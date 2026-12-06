@@ -1,0 +1,200 @@
+esphome:
+  name: vont-ssl02
+  friendly_name: Vont SSL02
+  includes_c:
+    - <ameba_soc.h>
+  build_path: build/vont-ssl02-controls
+  on_boot:
+    priority: 700
+    then:
+      - lambda: |-
+          // LibreTiny UART_Init clears ERBI after Serial.begin enables it.
+          UART_RxCmd(UART0_DEV, ENABLE);
+          UART_INTConfig(UART0_DEV, RUART_IER_ERBI, ENABLE);
+
+rtl87xx:
+  board: generic-rtl8710bn-2mb-468k
+
+logger:
+  baud_rate: 115200
+  hardware_uart: UART2
+  tx_buffer_size: 1024
+  level: DEBUG
+
+api:
+  actions:
+    - action: telink_frame
+      variables:
+        data: int[]
+      then:
+        - lambda: |-
+            if (data.size() < 9 || data.size() > 512) return;
+            std::vector<uint8_t> frame;
+            frame.reserve(data.size());
+            for (int value : data) {
+              if (value < 0 || value > 255) return;
+              frame.push_back(value);
+            }
+            if (frame[0] != 0xAA || frame[1] != 0x55 ||
+                ((size_t(frame[2]) << 8) | frame[3]) != frame.size()) return;
+            uint8_t sum = 0;
+            for (size_t i = 0; i + 1 < frame.size(); i++) sum += frame[i];
+            if ((sum ^ 0x33) != frame.back()) return;
+            id(telink_uart).write_array(frame.data(), frame.size());
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  ap:
+    ssid: "Vont-SSL02-Rescue"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+
+
+uart:
+  id: telink_uart
+  tx_pin: PA23
+  rx_pin: PA18
+  baud_rate: 115200
+  rx_buffer_size: 1024
+  debug:
+    direction: BOTH
+    dummy_receiver: true
+    after:
+      timeout: 100ms
+      bytes: 256
+    sequence:
+      - lambda: UARTDebug::log_hex(direction, bytes, ' ');
+
+button:
+  - platform: template
+    name: "Apply DIY effect"
+    on_press:
+      - lambda: |-
+          const auto style = id(diy_style).active_index();
+          const float speed = id(diy_speed).state;
+          if (!style || !std::isfinite(speed) || speed < 2 || speed > 100 ||
+              !id(telink_output).write_diy(*style + 1, std::lround(speed), id(diy_colors).state)) {
+            ESP_LOGW("vont", "Invalid DIY: use style 1..4, speed 2..100, 1..10 nonblack RRGGBB colors");
+          }
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [vont]
+
+light:
+  - platform: vont
+    name: "Strip"
+    id: strip
+    output_id: telink_output
+    uart_id: telink_uart
+    gamma_correct: 1.0
+    default_transition_length: 0s
+    restore_mode: RESTORE_DEFAULT_OFF
+
+select:
+  - platform: template
+    name: "Telink mode (requested)"
+    id: telink_mode
+    options:
+      - "00 - Legacy RGB"
+      - "01 - Microphone"
+      - "02 - Color"
+      - "03 - Scene"
+      - "04 - DIY"
+    update_interval: 1s
+    lambda: |-
+      const uint8_t mode = id(telink_output).get_mode();
+      return std::string(id(telink_mode).option_at(mode));
+    set_action:
+      - lambda: |-
+          const auto index = id(telink_mode).index_of(x.c_str());
+          if (index && *index < 5) id(telink_output).write_byte_property(2, *index);
+  - platform: template
+    name: "Telink scene (requested)"
+    id: telink_scene
+    optimistic: true
+    options:
+      - "01 - Jump / 100"
+      - "02 - Jump / 1"
+      - "03 - Jump / 22"
+      - "04 - Fade / 22"
+      - "05 - Fade / 50"
+      - "06 - Fade / 72"
+      - "07 - Jump / 72"
+      - "08 - Fade / 72"
+      - "09 - Fade / 72"
+      - "10 - Fade / 72"
+      - "11 - Twinkle / 100"
+      - "12 - Twinkle / 100"
+      - "13 - Jump / 72"
+      - "14 - Jump / 72"
+      - "15 - Jump / 72"
+      - "16 - Jump / 72"
+    set_action:
+      - lambda: |-
+          const auto index = id(telink_scene).index_of(x.c_str());
+          if (index) id(telink_output).write_scene(*index + 1);
+  - platform: template
+    name: "Music auto-color (requested)"
+    optimistic: true
+    options: ["Off", "On"]
+    set_action:
+      - lambda: |-
+          id(telink_output).write_byte_property(8, x == "On" ? 1 : 0);
+  - platform: template
+    name: "Music behavior (requested)"
+    optimistic: true
+    options: ["Dynamic", "Calm"]
+    set_action:
+      - lambda: |-
+          id(telink_output).write_byte_property(9, x == "Calm" ? 2 : 1);
+  - platform: template
+    name: "DIY style"
+    id: diy_style
+    optimistic: true
+    options: ["Fade", "Jump", "Twinkle", "Combo"]
+
+text:
+  - platform: template
+    name: "DIY colors (RRGGBB)"
+    id: diy_colors
+    mode: text
+    optimistic: true
+    min_length: 6
+    max_length: 69
+    initial_value: "FF0000 0000FF"
+
+number:
+  - platform: template
+    name: "DIY speed"
+    id: diy_speed
+    min_value: 2
+    max_value: 100
+    step: 1
+    initial_value: 50
+    optimistic: true
+    mode: slider
+  - platform: template
+    name: "Microphone sensitivity (requested)"
+    id: mic_sensitivity
+    min_value: 0
+    max_value: 100
+    step: 1
+    initial_value: 100
+    optimistic: true
+    mode: slider
+    set_action:
+      - lambda: |-
+          if (std::isfinite(x) && x >= 0 && x <= 100)
+            id(telink_output).write_byte_property(3, std::lround(x));

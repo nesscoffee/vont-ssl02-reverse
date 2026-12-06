@@ -1,0 +1,101 @@
+esphome:
+  name: vont-ssl02
+  friendly_name: Vont SSL02
+  includes_c:
+    - <ameba_soc.h>
+  build_path: .esphome/build/vont-ssl02-uart-probe
+  on_boot:
+    priority: 700
+    then:
+      - lambda: |-
+          // LibreTiny UART_Init clears ERBI after Serial.begin enables it.
+          UART_RxCmd(UART0_DEV, ENABLE);
+          UART_INTConfig(UART0_DEV, RUART_IER_ERBI, ENABLE);
+          ESP_LOGI("telink_diag", "RX enabled after UART setup: IER=%08lX", UART0_DEV->DLH_INTCR);
+
+rtl87xx:
+  board: generic-rtl8710bn-2mb-468k
+
+logger:
+  baud_rate: 115200
+  hardware_uart: UART2
+  tx_buffer_size: 1024
+  level: DEBUG
+
+api:
+  actions:
+    - action: telink_frame
+      variables:
+        data: int[]
+      then:
+        - lambda: |-
+            if (data.size() < 9 || data.size() > 512) return;
+            std::vector<uint8_t> frame;
+            frame.reserve(data.size());
+            for (int value : data) {
+              if (value < 0 || value > 255) return;
+              frame.push_back(value);
+            }
+            if (frame[0] != 0xAA || frame[1] != 0x55 ||
+                ((size_t(frame[2]) << 8) | frame[3]) != frame.size()) return;
+            uint8_t sum = 0;
+            for (size_t i = 0; i + 1 < frame.size(); i++) sum += frame[i];
+            if ((sum ^ 0x33) != frame.back()) return;
+            id(telink_uart).write_array(frame.data(), frame.size());
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  ap:
+    ssid: "Vont-SSL02-Rescue"
+    password: !secret ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+
+
+uart:
+  id: telink_uart
+  tx_pin: PA23
+  rx_pin: PA18
+  baud_rate: 115200
+  rx_buffer_size: 1024
+  debug:
+    direction: BOTH
+    dummy_receiver: true
+    after:
+      timeout: 100ms
+      bytes: 256
+    sequence:
+      - lambda: UARTDebug::log_hex(direction, bytes, ' ');
+
+button:
+  - platform: template
+    name: "Telink query state"
+    on_press:
+      - uart.write:
+          id: telink_uart
+          data: [0xAA, 0x55, 0x00, 0x09, 0x00, 0x00, 0x80, 0x82, 0x39]
+  - platform: template
+    name: "Telink query version"
+    on_press:
+      - uart.write:
+          id: telink_uart
+          data: [0xAA, 0x55, 0x00, 0x09, 0x00, 0x01, 0x80, 0x91, 0x29]
+
+  - platform: template
+    name: "Telink enable receiver"
+    on_press:
+      - lambda: |-
+          ESP_LOGI("telink_diag", "Before: IER=%08lX RX_PATH=%08lX LSR=%08lX RX_COUNT=%08lX",
+                   UART0_DEV->DLH_INTCR, UART0_DEV->RX_PATH, UART0_DEV->LSR, UART0_DEV->RX_BYTE_CNT);
+          UART_RxCmd(UART0_DEV, ENABLE);
+          UART_INTConfig(UART0_DEV, RUART_IER_ERBI, ENABLE);
+          ESP_LOGI("telink_diag", "After: IER=%08lX RX_PATH=%08lX LSR=%08lX RX_COUNT=%08lX",
+                   UART0_DEV->DLH_INTCR, UART0_DEV->RX_PATH, UART0_DEV->LSR, UART0_DEV->RX_BYTE_CNT);
